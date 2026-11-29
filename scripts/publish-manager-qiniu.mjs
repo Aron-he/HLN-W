@@ -9,7 +9,7 @@ const { compareVersions, fileDigest, maxFeedBytes, readRelease, releaseAssetUrl,
 const uploadOrigins = {
   z0: 'https://upload.qiniup.com',
   z1: 'https://upload-z1.qiniup.com',
-  z2: 'https://upload-z2.qiniup.com',
+  z2: 'https://up-z2.qiniup.com',
   'cn-east-2': 'https://up-cn-east-2.qiniup.com',
 }
 
