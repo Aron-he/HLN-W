@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash, createHmac } from 'node:crypto'
-import { open, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import updateFeed from '../electron/app-update-feed.cjs'
@@ -29,8 +29,8 @@ async function upload(config, prefix, source, file, mimeType, insertOnly) {
   const key = `${prefix}/${file}`
   const status = await new Promise((resolve, reject) => {
     const curl = spawn(process.platform === 'win32' ? 'curl.exe' : 'curl', [
-      '-q', '--silent', '--show-error', '--connect-timeout', '25', '--max-time', '1200',
-      '--speed-time', '90', '--speed-limit', '131072',
+      '-q', '--silent', '--show-error', '--connect-timeout', '25', '--max-time', '240',
+      '--speed-time', '120', '--speed-limit', '8192',
       '--output', process.platform === 'win32' ? 'NUL' : '/dev/null', '--write-out', '%{http_code}',
       '--form-string', `key=${key}`, '--form', 'token=<-',
       '--form', `file=@./${file};type=${mimeType}`, config.upload,
@@ -46,69 +46,6 @@ async function upload(config, prefix, source, file, mimeType, insertOnly) {
     curl.stdin.end(uploadToken(config, key, insertOnly))
   })
   if (status !== 200 && !(insertOnly && status === 614)) throw new Error(`Qiniu upload returned HTTP ${status}.`)
-}
-
-async function uploadArchive(config, prefix, path, release) {
-  const key = prefix + '/' + release.file
-  const endpoint = config.upload + '/buckets/' + config.bucket + '/objects/' +
-    safeBase64(Buffer.from(key)) + '/uploads'
-  const authorization = 'UpToken ' + uploadToken(config, key, true)
-  async function request(url, method, headers = {}, body, retryable = false) {
-    for (let attempt = 0; ; attempt++) {
-      const response = await fetch(url, {
-        method, headers: { Authorization: authorization, ...headers }, body,
-        redirect: 'error', signal: AbortSignal.timeout(75000),
-      }).catch(error => {
-        if (!retryable || attempt >= 3) throw new Error('Qiniu multipart ' + method + ' transport failed.', { cause: error })
-        return null
-      })
-      if (response?.ok) return response.json()
-      const status = response?.status
-      await response?.body?.cancel()
-      if (status === 614) return null
-      if (!retryable || attempt >= 3 || (status && status !== 429 && status < 500)) {
-        throw new Error('Qiniu multipart ' + method + ' returned HTTP ' + status + '.')
-      }
-      await delay((attempt + 1) * 2000)
-    }
-  }
-
-  const initiated = await request(endpoint, 'POST')
-  if (initiated === null) return
-  if (typeof initiated.uploadId !== 'string' || !initiated.uploadId) throw new Error('Qiniu did not return an upload ID.')
-  const upload = endpoint + '/' + encodeURIComponent(initiated.uploadId)
-  const archive = await open(path, 'r')
-  const partSize = 4 * 1024 * 1024
-  const count = Math.ceil(release.size / partSize)
-  const parts = new Array(count)
-  try {
-    for (let batch = 0; batch < count; batch += 4) {
-      await Promise.all(Array.from({ length: Math.min(4, count - batch) }, async (_, slot) => {
-        const index = batch + slot
-        const offset = index * partSize
-        const buffer = Buffer.allocUnsafe(Math.min(partSize, release.size - offset))
-        let received = 0
-        while (received < buffer.length) {
-          const { bytesRead } = await archive.read(buffer, received, buffer.length - received, offset + received)
-          if (!bytesRead) throw new Error('Unexpected end of release archive.')
-          received += bytesRead
-        }
-        const partNumber = index + 1
-        const part = await request(upload + '/' + partNumber, 'PUT', {
-          'Content-Type': 'application/octet-stream',
-          'Content-MD5': createHash('md5').update(buffer).digest('hex'),
-        }, buffer, true)
-        if (typeof part?.etag !== 'string' || !part.etag) throw new Error('Qiniu did not confirm part ' + partNumber + '.')
-        parts[index] = { partNumber, etag: part.etag }
-      }))
-      console.log('Qiniu archive parts: ' + Math.min(batch + 4, count) + '/' + count)
-    }
-    await request(upload, 'POST', { 'Content-Type': 'application/json' }, JSON.stringify({
-      parts, fname: release.file, mimeType: 'application/zip',
-    }))
-  } finally {
-    await archive.close()
-  }
 }
 
 async function readPublicManifest(channel) {
@@ -182,7 +119,22 @@ async function publish(stagedRoot, publicKeyPath, config) {
   if (await fileDigest(archive) !== release.sha256) throw new Error('Staged archive failed SHA-256 verification.')
   if (!alreadyCurrent) {
     console.log(`Uploading Qiniu archive: ${release.version}`)
-    await uploadArchive(config, prefix, archive, release)
+    let failure
+    const origins = config.upload === 'https://up-z2.qiniup.com'
+      ? [config.upload, 'https://upload-z2.qiniup.com', config.upload]
+      : [config.upload]
+    for (const origin of origins) {
+      try {
+        await upload({ ...config, upload: origin }, prefix, archive, release.file, 'application/zip', true)
+        failure = null
+        break
+      } catch (error) {
+        failure = error
+        console.error('Qiniu form upload attempt failed: ' + error.message)
+        if (!/HTTP 5[0-9]{2}|curl exit (28|55|56)/.test(error.message)) throw error
+      }
+    }
+    if (failure) throw failure
   }
   console.log(`Verifying public Qiniu archive: ${release.version}`)
   await verifyPublicArchive(channel, release)
