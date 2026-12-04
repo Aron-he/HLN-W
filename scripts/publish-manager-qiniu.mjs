@@ -121,7 +121,7 @@ async function publish(stagedRoot, publicKeyPath, config) {
     console.log(`Uploading Qiniu archive: ${release.version}`)
     let failure
     const origins = config.upload === 'https://up-z2.qiniup.com'
-      ? [config.upload, 'https://upload-z2.qiniup.com', config.upload]
+      ? ['https://upload-z2.qiniup.com', config.upload]
       : [config.upload]
     for (const origin of origins) {
       try {
