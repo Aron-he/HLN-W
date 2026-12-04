@@ -69,28 +69,41 @@ async function readPublicManifest(channel) {
 
 async function verifyPublicArchive(channel, release) {
   const url = releaseAssetUrl(release.file, release.version, channel.url)
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10 * 60_000) })
-    if (response.status === 404) {
-      await response.body?.cancel()
-      await delay(3000)
-      continue
+  const rangeSize = 1024 * 1024
+  const concurrentRanges = 4
+  const hash = createHash('sha256')
+
+  async function readRange(start) {
+    const end = Math.min(start + rangeSize, release.size) - 1
+    const length = end - start + 1
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        const response = await fetch(url, {
+          redirect: 'error', signal: AbortSignal.timeout(25_000), headers: { Range: `bytes=${start}-${end}` },
+        })
+        if (response.status !== 206 || response.headers.get('content-range') !== `bytes ${start}-${end}/${release.size}`
+          || response.headers.get('content-length') !== String(length)) {
+          await response.body?.cancel()
+          throw new Error(`Unexpected HTTP ${response.status} or range metadata.`)
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        if (bytes.byteLength !== length) throw new Error('Incomplete range.')
+        return bytes
+      } catch (error) {
+        if (attempt === 5) throw new Error(`Mirror archive bytes ${start}-${end}: ${error.message}`, { cause: error })
+        await delay(attempt * 1000)
+      }
     }
-    if (!response.ok || !response.body) {
-      await response.body?.cancel()
-      throw new Error(`Mirror archive returned HTTP ${response.status}.`)
-    }
-    const hash = createHash('sha256')
-    let size = 0
-    for await (const chunk of response.body) {
-      size += chunk.length
-      if (size > release.size) throw new Error('Public archive exceeded its signed size.')
-      hash.update(chunk)
-    }
-    if (size !== release.size || hash.digest('hex') !== release.sha256) throw new Error('Mirror archive failed SHA-256 verification.')
-    return
   }
-  throw new Error('The uploaded archive is not available at the mirror URL.')
+
+  for (let offset = 0; offset < release.size; offset += rangeSize * concurrentRanges) {
+    const ranges = []
+    for (let start = offset; start < Math.min(offset + rangeSize * concurrentRanges, release.size); start += rangeSize) {
+      ranges.push(readRange(start))
+    }
+    for (const bytes of await Promise.all(ranges)) hash.update(bytes)
+  }
+  if (hash.digest('hex') !== release.sha256) throw new Error('Mirror archive failed SHA-256 verification.')
 }
 
 async function publish(stagedRoot, publicKeyPath, config) {
