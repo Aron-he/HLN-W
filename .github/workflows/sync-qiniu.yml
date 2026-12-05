@@ -66,6 +66,9 @@ jobs:
           QINIU_MIRROR_FEED: ${{ steps.channel.outputs.mirror_feed }}
           QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
           QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          QINIU_RETENTION_ACCESS_KEY: ${{ secrets.QINIU_RETENTION_ACCESS_KEY }}
+          QINIU_RETENTION_SECRET_KEY: ${{ secrets.QINIU_RETENTION_SECRET_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
           QINIU_VERIFY_WRITE: ${{ inputs.verify_write && '1' || '0' }}
           UPDATE_PUBLIC_KEY: ${{ steps.channel.outputs.public_key }}
         run: node scripts/publish-manager-qiniu.mjs "$RUNNER_TEMP/hln-mirror" "$UPDATE_PUBLIC_KEY"
