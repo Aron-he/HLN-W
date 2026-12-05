@@ -1,74 +1,34 @@
-name: Sync Windows updates to Qiniu
-
+name: Check mirror object listing access
 on:
-  release:
-    types: [published]
   workflow_dispatch:
-    inputs:
-      verify_write:
-        description: Test Qiniu write access when the signed release is already mirrored
-        type: boolean
-        default: false
-
 permissions:
   contents: read
-
-concurrency:
-  group: hln-w-stable-mirror
-  cancel-in-progress: false
-
 jobs:
-  sync:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.release.prerelease == endsWith(github.event.release.tag_name, '-test'))
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Select the publication channel
-        id: channel
-        env:
-          PRERELEASE_TAG: ${{ github.event.release.prerelease && github.event.release.tag_name || '' }}
-          STABLE_MIRROR_FEED: ${{ vars.QINIU_MIRROR_FEED }}
-        run: |
-          if [[ -z "$PRERELEASE_TAG" ]]; then
-            if [[ -n "$STABLE_MIRROR_FEED" && "$STABLE_MIRROR_FEED" != https://*/stable/latest.json ]]; then
-              echo 'The stable mirror must use /stable/latest.json.' >&2
-              exit 1
-            fi
-            echo 'public_key=ed25519-public.pem' >> "$GITHUB_OUTPUT"
-            echo "mirror_feed=$STABLE_MIRROR_FEED" >> "$GITHUB_OUTPUT"
-          elif [[ "$PRERELEASE_TAG" =~ ^v(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})-test$ ]]; then
-            echo 'public_key=ed25519-test-public.pem' >> "$GITHUB_OUTPUT"
-            echo "source_feed=https://github.com/$GITHUB_REPOSITORY/releases/download/$PRERELEASE_TAG/latest.json" >> "$GITHUB_OUTPUT"
-            echo "mirror_feed=https://updates.wuyouxiang.top/test/$PRERELEASE_TAG/latest.json" >> "$GITHUB_OUTPUT"
-          else
-            echo 'Invalid mirror test release tag.' >&2
-            exit 1
-          fi
-      - name: Download and validate the current GitHub release
-        env:
-          UPDATE_PUBLIC_KEY: ${{ steps.channel.outputs.public_key }}
-          SOURCE_FEED: ${{ steps.channel.outputs.source_feed }}
-        run: node scripts/sync-manager-mirror.mjs "$RUNNER_TEMP/hln-mirror" "$UPDATE_PUBLIC_KEY" "$SOURCE_FEED"
-      - name: Publish ZIP and signed feed to Qiniu
-        if: vars.QINIU_MIRROR_ENABLED == '1'
+      - name: Check Qiniu mirror listing permission
+        shell: bash
         env:
           QINIU_BUCKET: ${{ vars.QINIU_BUCKET }}
-          QINIU_REGION: ${{ vars.QINIU_REGION }}
-          QINIU_MIRROR_FEED: ${{ steps.channel.outputs.mirror_feed }}
           QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
           QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
-          QINIU_RETENTION_ACCESS_KEY: ${{ secrets.QINIU_RETENTION_ACCESS_KEY }}
-          QINIU_RETENTION_SECRET_KEY: ${{ secrets.QINIU_RETENTION_SECRET_KEY }}
-          GITHUB_TOKEN: ${{ github.token }}
-          QINIU_VERIFY_WRITE: ${{ inputs.verify_write && '1' || '0' }}
-          UPDATE_PUBLIC_KEY: ${{ steps.channel.outputs.public_key }}
-        run: node scripts/publish-manager-qiniu.mjs "$RUNNER_TEMP/hln-mirror" "$UPDATE_PUBLIC_KEY"
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHmac } from 'node:crypto'
+          const { QINIU_BUCKET, QINIU_ACCESS_KEY, QINIU_SECRET_KEY } = process.env
+          const url = new URL('https://rsf.qiniuapi.com/list')
+          url.search = new URLSearchParams({ bucket: QINIU_BUCKET, prefix: 'stable/HLN-W-', limit:'100' })
+          const date = new Date().toISOString().replace(/[-:]|\.\d{3}/g, '')
+          const type = 'application/x-www-form-urlencoded'
+          const get = async (scheme, data, extraHeaders={}) => {
+            const digest = createHmac('sha1',QINIU_SECRET_KEY).update(data).digest('base64').replaceAll('+','-').replaceAll('/','_')
+            const response = await fetch(url,{headers:{Authorization:scheme+' '+QINIU_ACCESS_KEY+':'+digest, ...extraHeaders}, signal:AbortSignal.timeout(20000)})
+            const body = await response.json().catch(()=>({}))
+            const description = response.ok ? 'ok' : /not authorized|forbid|policy|permission|denied/i.test(body.error ?? '') ? 'permission' : /invalid|bad|illegal|auth/i.test(body.error ?? '') ? 'authentication' : 'unknown'
+            console.log('QINIU_LIST '+scheme+' HTTP '+response.status+' reason='+description+' entries='+(body.items?.length??0))
+          }
+          const request = url.pathname+url.search
+          await get('Qiniu','GET '+request+'\nHost: '+url.host+'\nContent-Type: '+type+'\nX-Qiniu-Date: '+date+'\n\n',{'Content-Type':type,'X-Qiniu-Date':date})
+          await get('QBox',request+'\n')
+          NODE
