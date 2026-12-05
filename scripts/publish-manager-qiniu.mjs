@@ -12,6 +12,7 @@ const uploadOrigins = {
   z2: 'https://upload-z2.qiniup.com',
   'cn-east-2': 'https://up-cn-east-2.qiniup.com',
 }
+const s3Regions = { z0: 'cn-east-1', z1: 'cn-north-1', z2: 'cn-south-1', 'cn-east-2': 'cn-east-2' }
 
 const safeBase64 = value => value.toString('base64').replaceAll('+', '-').replaceAll('/', '_')
 
@@ -144,6 +145,31 @@ async function listStableArchives(config) {
   return archives
 }
 
+function deleteStableArchive(config, key) {
+  const { accessKey, secretKey } = config.retention ?? config
+  if (![accessKey, secretKey].every(value => /^[a-z0-9_-]+$/i.test(value))) {
+    throw new Error('Invalid Qiniu retention credential format.')
+  }
+  const region = s3Regions[config.region]
+  const url = `https://${config.bucket}.s3.${region}.qiniucs.com/${key}`
+  return new Promise((resolve, reject) => {
+    const curl = spawn(process.platform === 'win32' ? 'curl.exe' : 'curl', [
+      '-q', '--silent', '--show-error', '--connect-timeout', '12', '--max-time', '30', '--proto', '=https',
+      '--aws-sigv4', `aws:amz:${region}:s3`, '--request', 'DELETE', '--config', '-', '--url', url,
+      '--output', process.platform === 'win32' ? 'NUL' : '/dev/null', '--write-out', '%{http_code}',
+    ], { stdio: ['pipe', 'pipe', 'inherit'] })
+    let code = ''
+    curl.stdout.setEncoding('ascii').on('data', value => { code += value })
+    curl.stdin.on('error', () => {})
+    curl.on('error', reject)
+    curl.on('close', exit => {
+      if (exit === 0 && ['200', '204'].includes(code)) resolve()
+      else reject(new Error(`Qiniu could not delete ${key} (HTTP ${code || '000'}). Check the S3 Bucket Policy for stable archives.`))
+    })
+    curl.stdin.end(`user = "${accessKey}:${secretKey}"\n`)
+  })
+}
+
 async function retainLatestArchive(config, channel, manifest, release) {
   const active = `stable/${release.file}`
   const archives = await listStableArchives(config)
@@ -168,12 +194,7 @@ async function retainLatestArchive(config, channel, manifest, release) {
     throw new Error('The public mirror manifest changed during retention. No archive was deleted.')
   }
   for (const { key } of older) {
-    const entry = safeBase64(Buffer.from(`${config.bucket}:${key}`))
-    const response = await manageObject(config, 'POST', new URL(`https://rs.qiniuapi.com/delete/${entry}`))
-    await response.body?.cancel()
-    if (!response.ok && response.status !== 612) {
-      throw new Error(`Qiniu could not delete ${key} (HTTP ${response.status}). Retention needs DeleteObject for stable archives.`)
-    }
+    await deleteStableArchive(config, key)
   }
   const remaining = await listStableArchives(config)
   if (remaining.length !== 1 || remaining[0].key !== active || remaining[0].size !== release.size) {
@@ -231,7 +252,7 @@ if (!root || !keyFile || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket ?? '')
   process.exitCode = 1
 } else {
   const retention = retentionAccessKey && retentionSecretKey ? { accessKey: retentionAccessKey, secretKey: retentionSecretKey } : undefined
-  await publish(root, keyFile, { bucket, feed, accessKey, secretKey, upload: origin, retention, verifyWrite: verifyWrite === '1' }).catch(error => {
+  await publish(root, keyFile, { bucket, region, feed, accessKey, secretKey, upload: origin, retention, verifyWrite: verifyWrite === '1' }).catch(error => {
     console.error(error.message)
     process.exitCode = 1
   })
