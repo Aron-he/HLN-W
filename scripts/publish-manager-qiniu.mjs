@@ -242,18 +242,24 @@ async function publish(stagedRoot, publicKeyPath, config) {
   if (prefix === 'stable') await retainLatestArchive(config, channel, manifest, release)
 }
 
-const [,, root, keyFile] = process.argv
-const { QINIU_BUCKET: bucket, QINIU_REGION: region, QINIU_MIRROR_FEED: feed,
-  QINIU_ACCESS_KEY: accessKey, QINIU_SECRET_KEY: secretKey, QINIU_VERIFY_WRITE: verifyWrite,
-  QINIU_RETENTION_ACCESS_KEY: retentionAccessKey, QINIU_RETENTION_SECRET_KEY: retentionSecretKey } = process.env
-const origin = Object.hasOwn(uploadOrigins, region) ? uploadOrigins[region] : undefined
-if (!root || !keyFile || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket ?? '') || !origin || !feed || !accessKey || !secretKey) {
-  console.error('Set the Qiniu region, bucket, HTTPS mirror feed, upload credentials and staged release paths.')
-  process.exitCode = 1
-} else {
-  const retention = retentionAccessKey && retentionSecretKey ? { accessKey: retentionAccessKey, secretKey: retentionSecretKey } : undefined
-  await publish(root, keyFile, { bucket, region, feed, accessKey, secretKey, upload: origin, retention, verifyWrite: verifyWrite === '1' }).catch(error => {
-    console.error(error.message)
+async function main() {
+  const [,, root, keyFile] = process.argv
+  const { QINIU_BUCKET: bucket, QINIU_REGION: region, QINIU_MIRROR_FEED: feed,
+    QINIU_ACCESS_KEY: accessKey, QINIU_SECRET_KEY: secretKey, QINIU_VERIFY_WRITE: verifyWrite,
+    QINIU_RETENTION_ACCESS_KEY: retentionAccessKey, QINIU_RETENTION_SECRET_KEY: retentionSecretKey } = process.env
+  const origin = Object.hasOwn(uploadOrigins, region) ? uploadOrigins[region] : undefined
+  if (!root || !keyFile || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket ?? '') || !origin || !feed || !accessKey || !secretKey) {
+    console.error('Set the Qiniu region, bucket, HTTPS mirror feed, upload credentials and staged release paths.')
     process.exitCode = 1
-  })
+  } else {
+    const retention = retentionAccessKey && retentionSecretKey ? { accessKey: retentionAccessKey, secretKey: retentionSecretKey } : undefined
+    await publish(root, keyFile, { bucket, region, feed, accessKey, secretKey, upload: origin, retention, verifyWrite: verifyWrite === '1' }).catch(error => {
+      console.error(error.message)
+      process.exitCode = 1
+    })
+  }
 }
+
+if (import.meta.main) await main()
+
+export { uploadOrigins, upload, readPublicManifest, verifyPublicArchive }
