@@ -16,6 +16,36 @@ const s3Regions = { z0: 'cn-east-1', z1: 'cn-north-1', z2: 'cn-south-1', 'cn-eas
 
 const safeBase64 = value => value.toString('base64').replaceAll('+', '-').replaceAll('/', '_')
 
+const retryDelays = [10_000, 30_000, 60_000]
+const transientNetwork = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ENETUNREACH', 'EHOSTUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+])
+
+function retryReason(error) {
+  if ([408, 429, 500, 502, 503, 504].includes(error.status)) return `HTTP ${error.status}`
+  if ([5, 6, 7, 16, 18, 28, 52, 55, 56, 92].includes(error.curlExit)) return `curl ${error.curlExit}`
+  const code = error.cause?.code ?? error.code
+  if (transientNetwork.has(code)) return code
+  if (error.name === 'TimeoutError') return 'timeout'
+  if (error instanceof TypeError && error.message === 'fetch failed' && !error.cause) return 'fetch failed'
+  if (error.staleFeed) return error.message
+}
+
+async function retryMirror(step, operation, wait = delay) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation(attempt)
+    } catch (error) {
+      const reason = retryReason(error)
+      const ms = retryDelays[attempt]
+      if (!reason || !ms) throw new Error(`${step}: ${reason ?? error.message}`, { cause: error })
+      console.warn(`${step}: ${reason} — retrying in ${ms / 1000}s (${attempt + 1}/${retryDelays.length}).`)
+      await wait(ms)
+    }
+  }
+}
+
 function uploadToken(config, key, insertOnly) {
   const policy = safeBase64(Buffer.from(JSON.stringify({
     scope: `${config.bucket}:${key}`,
@@ -26,11 +56,11 @@ function uploadToken(config, key, insertOnly) {
   return `${config.accessKey}:${signature}:${policy}`
 }
 
-async function upload(config, prefix, source, file, mimeType, insertOnly) {
+async function upload(config, prefix, source, file, mimeType, insertOnly, maxSeconds = 1200) {
   const key = `${prefix}/${file}`
   const status = await new Promise((resolve, reject) => {
     const curl = spawn(process.platform === 'win32' ? 'curl.exe' : 'curl', [
-      '-q', '--silent', '--show-error', '--connect-timeout', '25', '--max-time', '1200',
+      '-q', '--silent', '--show-error', '--connect-timeout', '25', '--max-time', String(maxSeconds),
       '--speed-time', '90', '--speed-limit', '131072',
       '--output', process.platform === 'win32' ? 'NUL' : '/dev/null', '--write-out', '%{http_code}',
       '--form-string', `key=${key}`, '--form', 'token=<-',
@@ -42,11 +72,13 @@ async function upload(config, prefix, source, file, mimeType, insertOnly) {
     curl.on('error', reject)
     curl.on('close', exit => {
       if (exit === 0) resolve(Number(code))
-      else reject(new Error(`Qiniu upload of ${file} ended with curl exit ${exit}.`))
+      else reject(Object.assign(new Error(`Qiniu upload of ${file} ended with curl exit ${exit}.`), { curlExit: exit }))
     })
     curl.stdin.end(uploadToken(config, key, insertOnly))
   })
-  if (status !== 200 && !(insertOnly && status === 614)) throw new Error(`Qiniu upload returned HTTP ${status}.`)
+  if (status !== 200 && !(insertOnly && status === 614)) {
+    throw Object.assign(new Error(`Qiniu upload returned HTTP ${status}.`), { status })
+  }
 }
 
 async function readPublicManifest(channel) {
@@ -56,7 +88,7 @@ async function readPublicManifest(channel) {
   if (!response.ok || !response.body) {
     await response.body?.cancel()
     if (response.status === 404) return null
-    throw new Error(`Mirror manifest returned HTTP ${response.status}.`)
+    throw Object.assign(new Error(`Mirror manifest returned HTTP ${response.status}.`), { status: response.status })
   }
   const chunks = []
   let length = 0
@@ -123,12 +155,15 @@ async function listStableArchives(config) {
   url.search = new URLSearchParams({ bucket: config.bucket, prefix: 'stable/HLN-W-', limit: '1000' })
   const markers = new Set()
   while (true) {
-    const response = await manageObject(config, 'GET', url)
-    if (!response.ok) {
-      await response.body?.cancel()
-      throw new Error(`Qiniu listing failed (HTTP ${response.status}). Retention needs ListObjects on the mirror bucket.`)
-    }
-    const result = await response.json()
+    const result = await retryMirror('List stable archives', async () => {
+      const response = await manageObject(config, 'GET', url)
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw Object.assign(new Error(`Qiniu listing failed (HTTP ${response.status}). Retention needs ListObjects on the mirror bucket.`),
+          { status: response.status })
+      }
+      return response.json()
+    })
     const items = result.items ?? []
     if (!Array.isArray(items) || (result.marker != null && typeof result.marker !== 'string')) {
       throw new Error('Qiniu returned an invalid object listing.')
@@ -190,7 +225,7 @@ async function retainLatestArchive(config, channel, manifest, release) {
       throw new Error(`Could not verify the GitHub copy of ${archive.file}. No archive was deleted.`)
     }
   }
-  if (!(await readPublicManifest(channel))?.equals(manifest)) {
+  if (!(await retryMirror('Check manifest before retention', () => readPublicManifest(channel)))?.equals(manifest)) {
     throw new Error('The public mirror manifest changed during retention. No archive was deleted.')
   }
   for (const { key } of older) {
@@ -203,7 +238,7 @@ async function retainLatestArchive(config, channel, manifest, release) {
   console.log(`Qiniu stable archives retained: ${release.version}. Removed ${older.length} older releases.`)
 }
 
-async function publish(stagedRoot, publicKeyPath, config) {
+async function publish(stagedRoot, publicKeyPath, config, { send = upload, wait = delay } = {}) {
   const channel = releaseChannel({ feed: config.feed, publicKey: await readFile(publicKeyPath, 'utf8') })
   const feedPath = join(stagedRoot, 'stable', 'latest.json')
   const manifest = await readFile(feedPath)
@@ -212,14 +247,17 @@ async function publish(stagedRoot, publicKeyPath, config) {
   if (channel.url.pathname !== `/${prefix}/latest.json`) {
     throw new Error('The mirror path does not match the signed release channel and version.')
   }
-  const prior = await readPublicManifest(channel)
-  if (prior) {
-    const lastRelease = readRelease(JSON.parse(prior), channel)
+  async function currentFeed() {
+    const current = await readPublicManifest(channel)
+    if (!current) return null
+    const lastRelease = readRelease(JSON.parse(current), channel)
     const order = compareVersions(release.version, lastRelease.version)
     if (order < 0 || (order === 0 && release.sha256 !== lastRelease.sha256)) {
       throw new Error('The mirror already serves a newer or conflicting release.')
     }
+    return current
   }
+  const prior = await retryMirror('Read mirror manifest', currentFeed, wait)
   const alreadyCurrent = prior?.equals(manifest) === true
   if (alreadyCurrent && !config.verifyWrite) {
     console.log(`Qiniu mirror already current: ${release.version}`)
@@ -230,13 +268,31 @@ async function publish(stagedRoot, publicKeyPath, config) {
   if (await fileDigest(archive) !== release.sha256) throw new Error('Staged archive failed SHA-256 verification.')
   if (!alreadyCurrent) {
     console.log(`Uploading Qiniu archive: ${release.version}`)
-    await upload(config, prefix, archive, release.file, 'application/zip', true)
+    // Leave time in the 45-minute job for range verification and publication.
+    const deadline = Date.now() + 30 * 60_000
+    await retryMirror('Upload ZIP', () => {
+      const remaining = Math.floor((deadline - Date.now()) / 1000)
+      if (remaining <= 0) throw new Error('ZIP upload time budget exhausted.')
+      return send(config, prefix, archive, release.file, 'application/zip', true, Math.min(1200, remaining))
+    }, wait)
   }
   console.log(`Verifying public Qiniu archive: ${release.version}`)
   await verifyPublicArchive(channel, release)
   console.log(`Writing signed Qiniu manifest: ${release.version}`)
-  await upload(config, prefix, feedPath, 'latest.json', 'application/json', false)
-  if (!(await readPublicManifest(channel))?.equals(manifest)) throw new Error('Mirror manifest is not current. Check the CDN cache settings.')
+  await retryMirror('Write signed manifest', async attempt => {
+    // A timeout may mean the write succeeded but the response was lost.
+    // Revalidate the public version before every overwrite, including retries.
+    const current = await currentFeed()
+    if (current?.equals(manifest) && (!config.verifyWrite || attempt > 0)) return
+    if (prior && !current) throw Object.assign(new Error('Previously verified mirror manifest is missing.'), { staleFeed: true })
+    await send(config, prefix, feedPath, 'latest.json', 'application/json', false, 60)
+  }, wait)
+  await retryMirror('Verify signed manifest', async () => {
+    const current = await currentFeed()
+    if (!current?.equals(manifest)) {
+      throw Object.assign(new Error('Mirror manifest is not current.'), { staleFeed: !current || prior?.equals(current) })
+    }
+  }, wait)
   if (alreadyCurrent) console.log(`Qiniu mirror write verified: ${release.version}`)
   else console.log(`Qiniu mirror published: ${release.version}`)
   if (prefix === 'stable') await retainLatestArchive(config, channel, manifest, release)
@@ -262,4 +318,4 @@ async function main() {
 
 if (import.meta.main) await main()
 
-export { uploadOrigins, upload, readPublicManifest, verifyPublicArchive }
+export { uploadOrigins, upload, readPublicManifest, verifyPublicArchive, publish, retryMirror }
