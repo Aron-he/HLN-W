@@ -1,0 +1,47 @@
+name: Sync HLN Beta updates to Qiniu
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      product:
+        description: Product
+        type: choice
+        options: [hln-w, hln-c]
+        required: true
+      tag:
+        description: Exact beta release tag (vX.Y.Z-beta)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hln-beta-qiniu-${{ inputs.product || 'hln-w' }}-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: vars.QINIU_MIRROR_ENABLED == '1' && (github.event_name == 'workflow_dispatch' || (github.event.release.prerelease && endsWith(github.event.release.tag_name, '-beta')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify and mirror immutable Beta package
+        env:
+          PRODUCT: ${{ inputs.product || 'hln-w' }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          QINIU_BUCKET: ${{ vars.QINIU_BUCKET }}
+          QINIU_REGION: ${{ vars.QINIU_REGION }}
+          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/publish-beta-qiniu.mjs "$PRODUCT" "$RELEASE_TAG" "$RUNNER_TEMP/beta"
