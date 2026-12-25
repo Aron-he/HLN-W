@@ -6,6 +6,7 @@ import {verifyPlayerInstaller} from './player-update-signature.mjs'
 import updateFeed from '../electron/app-update-feed.cjs'
 
 const [product,tag,output]=process.argv.slice(2)
+const promoteOnly=process.argv[5]==='--promote-only'
 const match=/^v((?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2})-beta$/.exec(tag??'')
 if(!['hln-w','hln-c'].includes(product)||!match||!output)throw new Error('Expected product, exact beta tag, output')
 const version=match[1],repo=product==='hln-w'?'HLN-W':'HLN-C'
@@ -37,6 +38,48 @@ const readAsset=async(name,max)=>{
 }
 const manifest=await readAsset('latest.json',65536)
 const m=JSON.parse(manifest)
+function manifestVersion(raw){
+ const data=JSON.parse(raw)
+ const p=product==='hln-w'?JSON.parse(Buffer.from(data.payload,'base64').toString('utf8')):data
+ if(p.track!=='beta'||!/^\d+\.\d+\.\d+$/.test(p.version))throw new Error('Invalid beta channel pointer')
+ return p.version
+}
+async function promote(){
+ if(manifestVersion(manifest)!==version)throw new Error('Version mismatch')
+ const pointer={url:new URL('https://updates.wuyouxiang.top/test/beta/'+product+'/latest.json')}
+ const prior=await readPublicManifest(pointer)
+ if(prior){
+  const order=updateFeed.compareVersions(manifestVersion(prior),version)
+  if(order>0){console.log('Newer beta pointer already present');return}
+  if(order===0&&!prior.equals(manifest))throw new Error('Conflicting same-version pointer')
+  if(prior.equals(manifest)){console.log('Beta pointer already current');return}
+ }
+ await mkdir(output,{recursive:true})
+ await writeFile(join(output,'latest.json'),manifest)
+ await retryMirror('Promote beta pointer',()=>upload(config,'test/beta/'+product,join(output,'latest.json'),'latest.json','application/json',false))
+ await retryMirror('Verify beta pointer',async()=>{const b=await readPublicManifest(pointer);if(!b?.equals(manifest))throw Object.assign(new Error('Awaiting CDN pointer'),{staleFeed:true});return b})
+ console.log('Verified latest beta pointer: '+pointer.url.href)
+}
+if(promoteOnly){
+ // Immutable version manifest exists only after the full publisher completed its signature
+ // and archive integrity checks; require that exact GitHub manifest and the exact asset size.
+ const prior=await readPublicManifest(mirror)
+ const a=r.assets.find(x=>x.name===filename&&x.state==='uploaded')
+ if(!prior?.equals(manifest)||!a||!/^sha256:[a-f0-9]{64}$/.test(a.digest))throw new Error('Beta has not completed immutable mirror verification')
+ const response=await fetch(new URL(filename,mirror.url),{method:'HEAD',redirect:'error',signal:AbortSignal.timeout(30000)})
+ if(!response.ok||Number(response.headers.get('content-length'))!==a.size)throw new Error('Verified beta archive size mismatch')
+ if(product==='hln-w'){
+  const key=await readFile('hln-w-beta-public.pem','utf8')
+  const release=updateFeed.readRelease(m,updateFeed.releaseChannel({feed:mirror.url.href,publicKey:key}))
+  if(release.track!=='beta'||release.version!==version||release.file!==filename||release.size!==a.size||'sha256:'+release.sha256!==a.digest)throw new Error('Invalid signed beta manifest')
+ }else{
+  const platform=m.platforms?.['windows-x86_64']
+  const sig=await readAsset(filename+'.sig',4096)
+  if(m.track!=='beta'||m.version!==version||platform?.url!=='https://hln.wuyouxiang.top/v1/updates/beta/hln-c/'+filename||platform.signature!==sig.toString().trim())throw new Error('Invalid beta metadata')
+ }
+ await promote()
+ process.exit(0)
+}
 const archive=await readAsset(filename,512*1024*1024)
 if(product==='hln-w'){
  const key=await readFile('hln-w-beta-public.pem','utf8')
@@ -59,3 +102,5 @@ await verifyPublicArchive(mirror,{version,file:filename,size:archive.length,sha2
 if(!prior)await retryMirror('Upload beta manifest',()=>upload(config,prefix,join(output,'latest.json'),'latest.json','application/json',true))
 if(!(await retryMirror('Read beta manifest',async()=>{const b=await readPublicManifest(mirror);if(!b)throw Object.assign(new Error('Awaiting CDN'),{staleFeed:true});return b})).equals(manifest))throw new Error('CDN manifest mismatch')
 console.log('Verified immutable beta CDN: '+mirror.url.href)
+
+await promote()

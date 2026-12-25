@@ -14,6 +14,10 @@ on:
         description: Exact beta release tag (vX.Y.Z-beta)
         type: string
         required: true
+      promote_only:
+        description: Promote already verified immutable CDN release to its latest pointer
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,4 +48,7 @@ jobs:
           QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
           QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/publish-beta-qiniu.mjs "$PRODUCT" "$RELEASE_TAG" "$RUNNER_TEMP/beta"
+        run: |
+          args=()
+          if [[ "$PROMOTE_ONLY" == 1 ]]; then args+=(--promote-only); fi
+          node scripts/publish-beta-qiniu.mjs "$PRODUCT" "$RELEASE_TAG" "$RUNNER_TEMP/beta" "\${args[@]}" 
