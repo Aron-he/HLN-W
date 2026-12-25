@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: hln-beta-qiniu-${{ inputs.product || 'hln-w' }}-${{ inputs.tag || github.event.release.tag_name }}
+  group: hln-beta-qiniu-${{ inputs.product || 'hln-w' }}
   cancel-in-progress: false
 
 jobs:
@@ -41,6 +41,7 @@ jobs:
           node-version: '24'
       - name: Verify and mirror immutable Beta package
         env:
+          PROMOTE_ONLY: ${{ inputs.promote_only && '1' || '0' }}
           PRODUCT: ${{ inputs.product || 'hln-w' }}
           RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
           QINIU_BUCKET: ${{ vars.QINIU_BUCKET }}
@@ -51,4 +52,4 @@ jobs:
         run: |
           args=()
           if [[ "$PROMOTE_ONLY" == 1 ]]; then args+=(--promote-only); fi
-          node scripts/publish-beta-qiniu.mjs "$PRODUCT" "$RELEASE_TAG" "$RUNNER_TEMP/beta" "\${args[@]}" 
+          node scripts/publish-beta-qiniu.mjs "$PRODUCT" "$RELEASE_TAG" "$RUNNER_TEMP/beta" "${args[@]}" 
