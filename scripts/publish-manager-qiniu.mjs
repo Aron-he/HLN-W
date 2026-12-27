@@ -100,10 +100,9 @@ async function readPublicManifest(channel) {
   return Buffer.concat(chunks)
 }
 
-async function verifyPublicArchive(channel, release) {
+async function verifyPublicArchive(channel, release, concurrentRanges = 4) {
   const url = releaseAssetUrl(release.file, release.version, channel.url)
   const rangeSize = 1024 * 1024
-  const concurrentRanges = 4
   const hash = createHash('sha256')
 
   async function readRange(start) {
@@ -149,13 +148,12 @@ async function manageObject(config, method, url) {
     redirect: 'error', signal: AbortSignal.timeout(30_000) })
 }
 
-async function listStableArchives(config) {
-  const archives = []
+async function* listMirrorKeys(config, prefix) {
   const url = new URL('https://rsf.qiniuapi.com/list')
-  url.search = new URLSearchParams({ bucket: config.bucket, prefix: 'stable/HLN-W-', limit: '1000' })
+  url.search = new URLSearchParams({ bucket: config.bucket, prefix, limit: '1000' })
   const markers = new Set()
   while (true) {
-    const result = await retryMirror('List stable archives', async () => {
+    const result = await retryMirror('List '+prefix, async () => {
       const response = await manageObject(config, 'GET', url)
       if (!response.ok) {
         await response.body?.cancel()
@@ -168,14 +166,19 @@ async function listStableArchives(config) {
     if (!Array.isArray(items) || (result.marker != null && typeof result.marker !== 'string')) {
       throw new Error('Qiniu returned an invalid object listing.')
     }
-    for (const { key, fsize } of items) {
-      const version = /^stable\/(HLN-W-((?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2})-win-x64\.zip)$/.exec(key)
-      if (version) archives.push({ key, file: version[1], version: version[2], size: fsize })
-    }
+    yield* items
     if (!result.marker) break
     if (markers.has(result.marker)) throw new Error('Qiniu repeated a listing marker.')
     markers.add(result.marker)
     url.searchParams.set('marker', result.marker)
+  }
+}
+
+async function listStableArchives(config) {
+  const archives = []
+  for await (const { key, fsize } of listMirrorKeys(config,'stable/HLN-W-')) {
+    const version = /^stable\/(HLN-W-((?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2})-win-x64\.zip)$/.exec(key)
+    if (version) archives.push({ key, file: version[1], version: version[2], size: fsize })
   }
   return archives
 }
@@ -269,7 +272,15 @@ async function publish(stagedRoot, publicKeyPath, config, { send = upload, wait 
   if (await fileDigest(archive) !== release.sha256) throw new Error('Staged archive failed SHA-256 verification.')
   if (release.delta && prefix==='stable' && !alreadyCurrent) {
     const {publishObjects}=await import('./manager-objects.mjs')
+    // Check existence at Kodo. A CDN GET before a first upload can cache a 404.
+    const known=new Set()
+    for await(const {key} of listMirrorKeys(config,'stable/objects/v1/')){
+      if(/^stable\/objects\/v1\/[a-f0-9]{64}$/.test(key))known.add(key.split('/').pop())
+    }
+    console.log('Existing immutable objects:',known.size)
     const stats=await publishObjects({zip:await readFile(archive),release,channel,config,send,
+      known,verifyLarge:(name,size)=>verifyPublicArchive(channel,{
+        file:'objects/v1/'+name,version:release.version,sha256:name,size},2),
       retry:(label,work)=>retryMirror(label,work,wait)})
     console.log('Verified immutable W objects',stats)
   }
