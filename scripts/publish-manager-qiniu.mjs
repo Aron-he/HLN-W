@@ -243,6 +243,7 @@ async function publish(stagedRoot, publicKeyPath, config, { send = upload, wait 
   const feedPath = join(stagedRoot, 'stable', 'latest.json')
   const manifest = await readFile(feedPath)
   const release = readRelease(JSON.parse(manifest), channel)
+  if(release.track==='beta')throw new Error('Private beta packages may not be uploaded to the public mirror.')
   const prefix = channel.url.pathname === '/stable/latest.json' ? 'stable' : `test/v${release.version}-test`
   if (channel.url.pathname !== `/${prefix}/latest.json`) {
     throw new Error('The mirror path does not match the signed release channel and version.')
@@ -266,6 +267,12 @@ async function publish(stagedRoot, publicKeyPath, config, { send = upload, wait 
   }
   const archive = join(stagedRoot, 'stable', release.file)
   if (await fileDigest(archive) !== release.sha256) throw new Error('Staged archive failed SHA-256 verification.')
+  if (release.delta && prefix==='stable' && !alreadyCurrent) {
+    const {publishObjects}=await import('./manager-objects.mjs')
+    const stats=await publishObjects({zip:await readFile(archive),release,channel,config,send,
+      retry:(label,work)=>retryMirror(label,work,wait)})
+    console.log('Verified immutable W objects',stats)
+  }
   if (!alreadyCurrent) {
     console.log(`Uploading Qiniu archive: ${release.version}`)
     // Leave time in the 45-minute job for range verification and publication.

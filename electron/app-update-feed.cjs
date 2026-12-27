@@ -34,7 +34,7 @@ function releaseChannel(config) {
   }
   const url = feedUrl(config.feed)
   const sources = [...new Set([url.href, ...mirrors.map(mirror => feedUrl(mirror).href)])].map(source => new URL(source))
-  return { url, mirrors: sources.slice(1), publicKey }
+  return { url, mirrors: sources.slice(1), publicKey, expectedTrack: config.expectedTrack }
 }
 
 function githubReleasePath(url) {
@@ -69,6 +69,7 @@ function readRelease(envelope, channel) {
     || release.file !== archiveName(release.version) || !Number.isSafeInteger(release.size)
     || release.size < 1 || release.size > maxArchiveBytes || typeof release.sha256 !== 'string'
     || !/^[a-f0-9]{64}$/.test(release.sha256)) throw new Error('Invalid release metadata.')
+  if (channel.expectedTrack && (release.track ?? 'stable') !== channel.expectedTrack) throw new Error('Wrong update track.')
   return release
 }
 
@@ -78,4 +79,9 @@ async function fileDigest(file) {
   return hash.digest('hex')
 }
 
-module.exports = { product, platform, maxFeedBytes, maxArchiveBytes, archiveName, compareVersions, releaseChannel, allowedRedirect, releaseAssetUrl, readRelease, fileDigest }
+function shouldOffer(current, target, installedTrack, selectedTrack) {
+  if (!['stable','beta'].includes(installedTrack) || !['stable','beta'].includes(selectedTrack)) return false
+  return installedTrack === 'beta' && selectedTrack === 'stable' || compareVersions(target,current)>0
+}
+
+module.exports = { shouldOffer, product, platform, maxFeedBytes, maxArchiveBytes, archiveName, compareVersions, releaseChannel, allowedRedirect, releaseAssetUrl, readRelease, fileDigest }

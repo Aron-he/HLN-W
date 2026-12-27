@@ -85,6 +85,7 @@ if(product==='hln-w'){
  const key=await readFile('hln-w-beta-public.pem','utf8')
  const release=updateFeed.readRelease(m,updateFeed.releaseChannel({feed:mirror.url.href,publicKey:key}))
  if(release.track!=='beta'||release.version!==version||release.file!==filename||release.size!==archive.length||release.sha256!==sha256(archive))throw new Error('W beta signature/metadata mismatch')
+ if(release.delta)(await import('./manager-objects.mjs')).verifyMembers(archive,release)
 }else{
  const key=await readFile('hln-c-beta-public.txt','utf8')
  const a=m.platforms?.['windows-x86_64']
